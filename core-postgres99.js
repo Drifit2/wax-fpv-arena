@@ -1,6 +1,6 @@
 'use strict';
 const {PgStorage}=require('./storage99-pg');
-const keys=['leaderboards.json','pilot_profiles.json','combat_stats.json'];
+const {keys,validateCore}=require('./core-records99');
 async function hydrateCore(pool){
  const pg=new PgStorage(pool), values={}, revisions=new Map();
  // One statement gives a consistent snapshot of all three records.
@@ -10,7 +10,7 @@ async function hydrateCore(pool){
   const value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(row.payload));
   const revision=Number(row.revision);
   if(!value||Array.isArray(value)||typeof value!=='object'||!Number.isSafeInteger(revision)||revision<1)throw Error('Invalid core record');
-  values[row.name]=value;revisions.set(row.name,revision);
+  values[row.name]=validateCore(row.name,value);revisions.set(row.name,revision);
  }
  if(revisions.size!==keys.length)throw Error('Core migration incomplete; refusing empty startup');
  let tail=Promise.resolve(),halted=false;

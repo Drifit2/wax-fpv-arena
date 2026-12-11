@@ -7,7 +7,8 @@ const season84=require('./season84');
 const relayIntegrity91=require('./relay-integrity91');
 const relayIntegrity92=require('./relay-integrity92');
 const root=__dirname,port=Number(process.env.PORT||8080),rooms=new Map();
-const corePersistence=require('./core-persistence99').createCorePersistence(root);
+let core;
+const {openCore}=require('./core-runtime99');
 // Serve only explicitly routed files. Missing assets must never crash the process.
 function serveLocalFile(res, filename, contentType) {
  const file=path.join(root,filename);
@@ -28,10 +29,8 @@ function serveLocalFile(res, filename, contentType) {
   stream.pipe(res);
  });
 }
-const boardFile=path.join(root,'leaderboards.json');
-const profileFile=path.join(root,'pilot_profiles.json');
-const combatFile=path.join(root,'combat_stats.json');let combatStats={};try{combatStats=JSON.parse(fs.readFileSync(combatFile,'utf8'))}catch{}
-function saveCombat(){return corePersistence.save('combat_stats.json',combatStats)}
+const {readCoreJson}=require('./core-records99');
+let boards,profiles,combatStats;
 const MATCH_MS=5*60*1000, SCORE_LIMIT=15;
 function spawn(team){return {x:team==='blue'?55:-55,y:7,z:0}}
 function matchState(r){return {type:'matchState',premium:!!r.premium,mode:r.mode,remaining:Math.max(0,Math.ceil((r.endsAt-Date.now())/1000)),ended:r.ended,winner:r.winner,teamScores:r.teamScores,scoreLimit:SCORE_LIMIT}}
@@ -39,13 +38,10 @@ function endMatch(r,winner){if(r.ended)return;r.ended=true;r.winner=winner;broad
 function checkMatch(r){if(r.mode==='race'||r.ended)return;if(r.teamScores.red>=SCORE_LIMIT||r.teamScores.blue>=SCORE_LIMIT)endMatch(r,r.teamScores.red===r.teamScores.blue?'draw':r.teamScores.red>r.teamScores.blue?'red':'blue');else if(Date.now()>=r.endsAt){if(r.mode==='combat'){const sorted=[...r.pilots.values()].sort((a,b)=>b.kills-a.kills);endMatch(r,sorted.length&&sorted[0].kills>0?sorted[0].name:'draw')}else endMatch(r,r.teamScores.red===r.teamScores.blue?'draw':r.teamScores.red>r.teamScores.blue?'red':'blue')}}
 setInterval(()=>{for(const r of rooms.values()){checkMatch(r);if(r.mode!=='race')broadcast(r,matchState(r))}},1000).unref();
 // Premium access is revalidated while players remain in the room; ownership changes revoke access.
-setInterval(async()=>{for(const r of rooms.values()){if(!r.premium)continue;for(const p of [...r.pilots.values()]){if(p.premiumRechecking)continue;p.premiumRechecking=true;try{const session=sessionByToken(p.premiumSessionToken);if(!session||session.account!==p.premiumAccount||(await lookupEligible(session.account,p.premiumAsset)).eligible!==true)throw Error('Premium NFT entitlement expired or revoked');p.premiumChecked=Date.now()}catch{send(p.ws,{type:'error',message:'Premium entitlement could not be verified; removed from premium arena'});leave(p)}finally{p.premiumRechecking=false}}}},60000).unref();let profiles={};try{profiles=JSON.parse(fs.readFileSync(profileFile,'utf8'))}catch{}
-function saveProfiles(){return corePersistence.save('pilot_profiles.json',profiles)}
+setInterval(async()=>{for(const r of rooms.values()){if(!r.premium)continue;for(const p of [...r.pilots.values()]){if(p.premiumRechecking)continue;p.premiumRechecking=true;try{const session=sessionByToken(p.premiumSessionToken);if(!session||session.account!==p.premiumAccount||(await lookupEligible(session.account,p.premiumAsset)).eligible!==true)throw Error('Premium NFT entitlement expired or revoked');p.premiumChecked=Date.now()}catch{send(p.ws,{type:'error',message:'Premium entitlement could not be verified; removed from premium arena'});leave(p)}finally{p.premiumRechecking=false}} }},60000).unref();
 function guestToken(){return crypto.randomBytes(32).toString('hex')}
-let boards={};try{boards=JSON.parse(fs.readFileSync(boardFile,'utf8'))}catch{}
-function persist(){return corePersistence.save('leaderboards.json',boards)}
 function cleanCourse(c){return String(c||'').slice(0,80).replace(/[^a-zA-Z0-9:_-]/g,'')}
-function boardFor(c){return (boards[c]||[]).slice(0,15)}
+function boardFor(c){return Object.hasOwn(boards,c)?boards[c].slice(0,15):[]}
 // WAX Cloud Wallet legacy proof authentication: backend verifies the signed nonce
 // against the active/owner keys currently returned by a trusted WAX RPC node.
 const authChallenges=new Map(),authSessions=new Map();
@@ -779,9 +775,13 @@ if(pathname==='/api/season/config'&&req.method==='GET'){
 }
 if(pathname==='/season.html'&&req.method==='GET'){return serveLocalFile(res,'season.html','text/html; charset=utf-8')}
 if(pathname==='/waxjs.js'&&req.method==='GET')return serveLocalFile(res,'waxjs.js','application/javascript; charset=utf-8');
+if(pathname==='/healthz' && req.method==='GET') {
+ res.setHeader('cache-control','no-store');
+ return jsonResponse(res,core&&!core.halted?200:503,{ready:!!core&&!core.halted});
+}
 if(pathname==='/api/guest-profile' && req.method==='POST'){
  res.setHeader('content-type','application/json');res.setHeader('cache-control','no-store');
- const token=guestToken(),id=crypto.randomUUID();profiles[id]={tokenHash:crypto.createHash('sha256').update(token).digest('hex'),created:Date.now(),name:'Pilot'};try{await saveProfiles()}catch(e){delete profiles[id];console.error('Profile persistence failed',e.message);res.statusCode=503;res.end(JSON.stringify({error:'Profile storage unavailable'}));return;}res.end(JSON.stringify({id,token,kind:'guest',walletVerified:false}));return;
+ const token=guestToken(),id=crypto.randomUUID();try{await core.mutate('pilot_profiles.json',next=>{next[id]={tokenHash:crypto.createHash('sha256').update(token).digest('hex'),created:Date.now(),name:'Pilot'};});profiles=core.values['pilot_profiles.json'];}catch(e){console.error('Profile persistence failed',e.message);res.statusCode=503;res.end(JSON.stringify({error:'Profile storage unavailable'}));return;}res.end(JSON.stringify({id,token,kind:'guest',walletVerified:false}));return;
 }
 if(pathname==='/api/verify-asset'){
  res.setHeader('content-type','application/json; charset=utf-8');res.setHeader('cache-control','no-store');
@@ -899,10 +899,22 @@ function team75SaveHistory(){const tmp=team75HistoryFile+'.tmp';fs.writeFileSync
 // so unfinished races are recorded as interrupted (never awarded) instead of resumed.
 const team76JournalFile=path.join(root,'team76_active.json');
 const team76InterruptedFile=path.join(root,'team76_interrupted.json');
-let team76Interrupted=[];try{const h=JSON.parse(fs.readFileSync(team76InterruptedFile,'utf8'));if(Array.isArray(h))team76Interrupted=h.slice(-100)}catch{}
-function team76Atomic(file,value){const tmp=file+'.tmp';fs.writeFileSync(tmp,JSON.stringify(value));fs.renameSync(tmp,file)}
-try{const previous=JSON.parse(fs.readFileSync(team76JournalFile,'utf8'));if(Array.isArray(previous)&&previous.length){for(const m of previous){team76Interrupted.push({id:m.id,fixture73:m.fixture73||null,accounts:m.accounts||[],reason:'server_restart',at:new Date().toISOString(),prizeEligible:false});}team76Interrupted=team76Interrupted.slice(-100);team76Atomic(team76InterruptedFile,team76Interrupted)}}catch{}
-team76Atomic(team76JournalFile,[]);
+let team76Interrupted=[];
+function team76Atomic(file,value){const tmp=file+'.tmp';fs.writeFileSync(tmp,JSON.stringify(value),{mode:0o600});fs.renameSync(tmp,file)}
+function team76ReadJournal(file){
+ try{const rows=JSON.parse(fs.readFileSync(file,'utf8'));if(!Array.isArray(rows)||rows.some(row=>!row||typeof row.id!=='string'))throw Error('Invalid team race journal');return rows}
+ catch(e){if(e.code==='ENOENT')return [];throw Error('Cannot read team race journal', {cause:e})}
+}
+function team76Recover(){
+ team76Interrupted=team76ReadJournal(team76InterruptedFile).slice(-100);
+ const previous=team76ReadJournal(team76JournalFile);
+ if(previous.length){
+  const known=new Set([...team72History,...team76Interrupted].map(row=>row.id));
+  for(const m of previous){if(known.has(m.id))continue;known.add(m.id);team76Interrupted.push({id:m.id,fixture73:m.fixture73||null,accounts:m.accounts||[],reason:'server_restart',at:new Date().toISOString(),prizeEligible:false})}
+  team76Interrupted=team76Interrupted.slice(-100);team76Atomic(team76InterruptedFile,team76Interrupted);
+ }
+ team76Atomic(team76JournalFile,[]);
+}
 function team76Journal(){team76Atomic(team76JournalFile,[...team72Matches.values()].filter(m=>!m.done).map(m=>({id:m.id,fixture73:m.fixture73||null,accounts:m.pilots.map(p=>p.team72Account),startAt:m.startAt,deadline:m.deadline})));}
 function team75PublicState(m){return {id:m.id,fixture73:m.fixture73||null,startAt:m.startAt,deadline:m.deadline,serverAt:Date.now(),pilots:m.pilots.map(team72State),disconnected:[...m.disconnected.keys()],reconnectGraceMs:TEAM74_GRACE_MS}}
 
@@ -962,7 +974,7 @@ if(m.type==='rankedRematch'){const session=sessionByToken(m.token);if(!session)r
 if(m.type==='rankedCancel'){rankedDrop(p);rankedSend(p,{type:'rankedCancelled',reason:'Cancelled'});return}
 if(m.type==='rankedControl'){const match=rankedMatches.get(p.rankedMatch);if(!match||match.done||!p.rankedFlight)return;const sess=sessionByToken(p.rankedToken);if(!sess||sess.account!==p.rankedAccount)return rankedSend(p,{type:'rankedError',message:'Session expired'});const c=m.controls||{};if(!['throttle','turn','lift'].every(k=>typeof c[k]==='number'&&Number.isFinite(c[k])&&Math.abs(c[k])<=1))return rankedSend(p,{type:'rankedError',message:'Invalid controls'});p.rankedControls={throttle:c.throttle,turn:c.turn,lift:c.lift};return}
 if(m.type==='rankedFinish')return rankedSend(p,{type:'rankedError',message:'Manual finish submission disabled. Fly through all eight gates.'});
-if(m.type==='join'){leave(p);p.profileId=null;const profile=profiles[String(m.profileId||'')];if(profile&&typeof m.guestToken==='string'&&m.guestToken.length===64){const hash=crypto.createHash('sha256').update(m.guestToken).digest('hex');if(crypto.timingSafeEqual(Buffer.from(hash),Buffer.from(profile.tokenHash)))p.profileId=String(m.profileId)}
+if(m.type==='join'){if(p.persistPending||p.killPending||p.finishPending)return send(ws,{type:'error',message:'A result is being saved; try again'});leave(p);p.profileId=null;const profileId=String(m.profileId||'');const profile=Object.hasOwn(profiles,profileId)?profiles[profileId]:null;if(profile&&typeof m.guestToken==='string'&&m.guestToken.length===64){const hash=crypto.createHash('sha256').update(m.guestToken).digest('hex');if(crypto.timingSafeEqual(Buffer.from(hash),Buffer.from(profile.tokenHash)))p.profileId=String(m.profileId)}
 const requestedPremium=!!m.premium;const requestedMode=String(m.mode||'');if(requestedPremium){if(!['combat','tdm','ctf'].includes(requestedMode))return send(ws,{type:'error',message:'Premium rooms require a combat mode'});const sess=sessionByToken(m.token);if(!sess)return send(ws,{type:'error',message:'Premium arena requires verified wallet login'});let eligible;try{eligible=await lookupEligible(sess.account,String(m.premiumAsset||''))}catch{return send(ws,{type:'error',message:'NFT ownership verification unavailable — premium entry denied'})}if(!eligible.eligible)return send(ws,{type:'error',message:'Approved combat pass NFT required'});p.premiumAccount=sess.account;p.premiumAsset=eligible.asset;p.premiumSessionToken=m.token;p.premiumChecked=Date.now()}else{p.premiumAccount=null;p.premiumAsset=null;p.premiumSessionToken=null;}const roomBase=String(m.room||'public').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,18)||'public';const room=(requestedPremium?'premium_':'free_')+roomBase;p.nftAsset=null;p.nftPaint=null;p.nftAccount=null;p.nftTheme=null;p.name=String(m.name||'Pilot').replace(/[<>]/g,'').slice(0,20);p.room=room;p.raceStarted=0;const course=cleanCourse(m.course),mode=['combat','tdm','ctf'].includes(m.mode)?m.mode:'race';if(!rooms.has(room))rooms.set(room,{pilots:new Map(),course,mode,premium:requestedPremium,teamScores:{red:0,blue:0},flag:{carrier:null,at:'base'},endsAt:Date.now()+MATCH_MS,ended:false,winner:null});const r=rooms.get(room);if(r.pilots.size>=24){p.room=null;return send(ws,{type:'error',message:'Room full (24 pilots)'})}if(r.course!==course||r.mode!==mode||r.premium!==requestedPremium){p.room=null;return send(ws,{type:'error',message:'Room uses a different course; match environment, seed and quad'})}p.team=['red','blue'].includes(m.team)?m.team:([...r.pilots.values()].filter(v=>v.team==='red').length<=[...r.pilots.values()].filter(v=>v.team==='blue').length?'red':'blue');r.pilots.set(p.id,p);send(ws,{type:'welcome',id:p.id,room,guestAuthenticated:!!p.profileId,walletVerified:!!p.premiumAccount,premium:requestedPremium,team:p.team,mode:r.mode,spawn:spawn(p.team)});send(ws,matchState(r));roster(r);leaders(r);combatBoard(r);return}
 if(!p.room)return;const r=rooms.get(p.room);if(!r)return;
 if(m.type==='nftEquip'){if(p.nftChecking)return;p.nftChecking=true;(async()=>{try{const session=typeof m.token==='string'?sessionByToken(m.token):null;if(!session)throw Error('Verified wallet session required');const result=await lookupEligible(session.account,String(m.asset||''));if(!result.eligible)throw Error('NFT is not owned or approved');p.nftAsset=result.asset;p.nftAccount=session.account;p.nftTheme=result.theme;p.nftPaint=({neon:'00f5ef',storm:'577cff',vanguard:'ff385b',legacy:'ffd700'})[result.theme];send(ws,{type:'nftEquipResult',ok:true,asset:result.asset,account:session.account,theme:result.theme});roster(r)}catch(e){p.nftAsset=null;p.nftPaint=null;p.nftAccount=null;p.nftTheme=null;send(ws,{type:'nftEquipResult',ok:false,error:String(e.message||'Verification unavailable')});roster(r)}finally{p.nftChecking=false}})();return}
@@ -971,19 +983,27 @@ if(m.type==='profile'){const paint=String(m.paint||'');const frameStyle=String(m
 if(m.type==='state'){const now=Date.now();if(now-p.last<45)return;p.last=now;const vals=[m.x,m.y,m.z,m.yaw];if(!vals.every(v=>typeof v==='number'&&Number.isFinite(v)&&Math.abs(v)<5000))return;p.position={x:m.x,y:m.y,z:m.z,yaw:m.y,at:now};broadcast(r,{type:'state',id:p.id,x:m.x,y:m.y,z:m.z,yaw:m.yaw,course:String(m.course||'').slice(0,80)},ws)}
 if(m.type==='flagAction'&&r.mode==='ctf'&&!r.ended){const now=Date.now();if(!p.position||now-p.position.at>1000||p.hp<=0)return;const bases={red:{x:-55,z:0},blue:{x:55,z:0}};const near=(b)=>Math.hypot(p.position.x-b.x,p.position.z-b.z)<13;if(!r.flag.carrier&&near(bases[p.team==='red'?'blue':'red'])){r.flag={carrier:p.id,at:'carried'};broadcast(r,{type:'flagEvent',message:p.name+' stole the flag'});}else if(r.flag.carrier===p.id&&near(bases[p.team])){r.teamScores[p.team]++;r.flag={carrier:null,at:'base'};broadcast(r,{type:'flagEvent',message:p.name+' captured the flag for '+p.team});}combatBoard(r);checkMatch(r);return}
 if(m.type==='combatFire'&&r.mode!=='race'&&!r.ended){if(r.premium&&(!sessionByToken(p.premiumSessionToken)||Date.now()-p.premiumChecked>90000))return send(ws,{type:'error',message:'Premium entitlement refresh required'});
- const now=Date.now();if(now-p.lastShot<450||!p.position||now-p.position.at>1000||p.hp<=0)return;
+ const now=Date.now();if(p.persistPending||p.killPending||now-p.lastShot<450||!p.position||now-p.position.at>1000||p.hp<=0)return;
  p.lastShot=now;const o=p.position,dir={x:Math.sin(o.yaw),z:-Math.cos(o.yaw)};
  let victim=null,nearest=110;
  for(const other of r.pilots.values()){
-  if(other===p||(r.mode!=='combat'&&other.team===p.team)||!other.position||other.hp<=0||now-other.position.at>1000||now<other.spawnShield)continue;
+  if(other===p||(r.mode!=='combat'&&other.team===p.team)||!other.position||other.hp<=0||other.persistPending||now-other.position.at>1000||now<other.spawnShield)continue;
   const dx=other.position.x-o.x,dy=other.position.y-o.y,dz=other.position.z-o.z;
   const forward=dx*dir.x+dz*dir.z,side=Math.abs(dx*dir.z-dz*dir.x);
   if(forward>0&&forward<nearest&&side<3.5&&Math.abs(dy)<3.5){nearest=forward;victim=other}
  }
- if(victim){victim.hp=Math.max(0,victim.hp-25);send(victim.ws,{type:'combatHit',hp:victim.hp,attacker:p.name});if(victim.hp===0){p.kills++;victim.deaths++;if(r.mode==='tdm')r.teamScores[p.team]++;if(r.flag?.carrier===victim.id){r.flag={carrier:null,at:'base'};broadcast(r,{type:'flagEvent',message:'Flag returned to base'})}victim.hp=100;victim.spawnShield=now+3000;victim.position=null;send(victim.ws,{type:'combatRespawn',hp:100,spawn:spawn(victim.team)});
- const key=p.profileId||'guest:'+p.id;combatStats[key]??={kills:0,deaths:0,wins:0};combatStats[key].kills++;if(victim.profileId){combatStats[victim.profileId]??={kills:0,deaths:0,wins:0};combatStats[victim.profileId].deaths++}try{await saveCombat()}catch(e){console.error('Combat stats persistence failed',e.message);send(ws,{type:'error',message:'Combat statistics storage unavailable'});return;}broadcast(r,{type:'combatKill',attacker:p.name,victim:victim.name});}combatBoard(r);checkMatch(r)}return;
+ if(victim){if(victim.hp<=25){if(victim.persistPending)return;victim.persistPending=true;p.killPending=true;try{await core.mutate('combat_stats.json',next=>{const key=p.profileId||'guest:'+p.id;next[key]??={kills:0,deaths:0,wins:0};next[key].kills++;if(victim.profileId){next[victim.profileId]??={kills:0,deaths:0,wins:0};next[victim.profileId].deaths++;}});combatStats=core.values['combat_stats.json'];}catch(e){send(ws,{type:'error',message:'Combat statistics storage unavailable'});return;}finally{victim.persistPending=false;p.killPending=false;}}victim.hp=Math.max(0,victim.hp-25);send(victim.ws,{type:'combatHit',hp:victim.hp,attacker:p.name});if(victim.hp===0){p.kills++;victim.deaths++;if(r.mode==='tdm')r.teamScores[p.team]++;if(r.flag?.carrier===victim.id){r.flag={carrier:null,at:'base'};broadcast(r,{type:'flagEvent',message:'Flag returned to base'})}victim.hp=100;victim.spawnShield=now+3000;victim.position=null;send(victim.ws,{type:'combatRespawn',hp:100,spawn:spawn(victim.team)});
+broadcast(r,{type:'combatKill',attacker:p.name,victim:victim.name});}combatBoard(r);checkMatch(r)}return;
 }
-if(m.type==='start'){p.raceStarted=Date.now();return}
-if(m.type==='finish'){if(typeof m.time!=='number'||!Number.isFinite(m.time)||m.time<1||m.time>3600)return;const course=cleanCourse(m.course);if(course!==r.course)return;const now=Date.now();if(!p.raceStarted||now-p.raceStarted<1000||now-p.raceStarted<m.time*850||now-p.lastFinish<1500)return send(ws,{type:'error',message:'Race submission rejected: server timing check failed'});p.lastFinish=now;p.raceStarted=0;const row={name:p.name,time:Math.round(m.time*100)/100,course,date:Date.now(),verified:false,guestAuthenticated:!!p.profileId};boards[course]=[...boardFor(course),row].sort((a,b)=>a.time-b.time).slice(0,15);try{await persist()}catch(e){console.error('Leaderboard persistence failed',e.message);send(ws,{type:'error',message:'Race result storage unavailable'});return;}leaders(r)}
+if(m.type==='start'){if(r.mode==='race'&&!p.finishPending)p.raceStarted=Date.now();return}
+if(m.type==='finish'){if(r.mode!=='race'||p.finishPending)return;if(typeof m.time!=='number'||!Number.isFinite(m.time)||m.time<1||m.time>3600)return;const course=cleanCourse(m.course);if(course!==r.course)return;const now=Date.now();if(!p.raceStarted||now-p.raceStarted<1000||now-p.raceStarted<m.time*850||now-p.lastFinish<1500)return send(ws,{type:'error',message:'Race submission rejected: server timing check failed'});p.finishPending=true;p.lastFinish=now;p.raceStarted=0;const row={name:p.name,time:Math.round(m.time*100)/100,course,date:Date.now(),verified:false,guestAuthenticated:!!p.profileId};try{await core.mutate('leaderboards.json',next=>{const previous=Object.hasOwn(next,course)?next[course]:[];Object.defineProperty(next,course,{value:[...previous,row].sort((a,b)=>a.time-b.time).slice(0,15),enumerable:true,writable:true,configurable:true});});boards=core.values['leaderboards.json'];}catch(e){console.error('Leaderboard persistence failed',e.message);send(ws,{type:'error',message:'Race result storage unavailable'});return;}finally{p.finishPending=false;}leaders(r)}
 });ws.on('close',()=>{team72Drop(p);rankedDrop(p);leave(p)});ws.on('error',()=>{team72Drop(p);rankedDrop(p);leave(p)})});
-server.listen(port,()=>console.log(`WAX FPV Arena: http://localhost:${port}`));
+async function start(){
+ const backend=process.env.FPV_STORAGE_BACKEND||'json';
+ core=await openCore({backend,root,initial:backend==='json'?readCoreJson(root):undefined,
+ poolFactory:()=>require('./postgres-config99').openPool()});
+ boards=core.values['leaderboards.json'];profiles=core.values['pilot_profiles.json'];combatStats=core.values['combat_stats.json'];
+ team76Recover();
+ server.listen(port,()=>console.log(`WAX FPV Arena: http://localhost:${server.address().port}`));
+}
+start().catch(e=>{console.error('Core storage startup failed:',e.code||e.message);process.exit(1);});

@@ -1,6 +1,6 @@
 {
   "name": "wax-fpv-arena",
-  "version": "0.9.8",
+  "version": "0.9.9",
   "private": true,
   "description": "Browser 3D FPV racing prototype with WebSocket rooms",
   "scripts": {
@@ -26,16 +26,25 @@
     "test:runtime": "node tests/runtime95.js",
     "test:season-lifecycle": "node tests/lifecycle96.js",
     "test:controller": "node tests/controller97.js",
-    "test:isolation": "node tests/isolation98.js"
+    "test:isolation": "node tests/isolation98.js",
+    "test:core": "node --test core-runtime99.test.js core-postgres99.test.js core-persistence99.test.js storage99.test.js transaction99.test.js tests/wallet-deps99.js",
+    "test:postgres": "node tests/postgres99-e2e.js",
+    "storage:core": "node migrate-core99.js"
   },
   "dependencies": {
     "eosjs-ecc": "^4.0.7",
-    "ws": "^8.18.0"
+    "pg": "8.23.1",
+    "ws": "8.23.2"
   },
   "engines": {
     "node": ">=18"
   },
   "devDependencies": {
     "jsdom": "^24.1.3"
+  },
+  "overrides": {
+    "eosjs-ecc": {
+      "@babel/runtime": "7.29.7"
+    }
   }
 }

@@ -1,3 +1,21 @@
-# Alpha 9.9 infrastructure prototype
+# WAX FPV Arena Alpha 9.9
 
-No runtime integration yet. storage99.js provides allowlisted local JSON storage and offline export/restore. Export only from a quiescent or consistent copied filesystem; live writes can produce inconsistent cross-file snapshots. Keep each server export separate and private; snapshots contain potentially sensitive player records and tokens. Never commit snapshots. Restore only into a new directory, inspect conflicts manually, and retain originals. PostgreSQL adapter, transaction semantics, live data recovery and regression testing remain pending. Do not deploy or change main. All three live services reported commit c81ec07752c3ed13ff4a58c5ec3183a0d4968290. Disk attachment and live file contents unverified. No provider provisioned.
+Local release candidate for `development/alpha-9.9`. See [release readiness](RELEASE-READINESS-9.9.md) and [hosting and rollback plan](MIGRATION-9.9.md).
+
+```sh
+npm ci
+npm start
+```
+
+JSON remains the default. To use PostgreSQL, prepare the core tables with the reviewed import procedure, supply a TLS-verified `DATABASE_URL`, and set `FPV_STORAGE_BACKEND=postgres`. An incomplete or invalid database does not fall back to empty JSON. Only guest profiles, basic leaderboards, and persistent combat totals use PostgreSQL in this release; team race journals and other legacy files still need a durable filesystem.
+
+```sh
+npm test
+npm run test:core
+npm run test:all-integration
+# Requires a disposable loopback PostgreSQL cluster with TLS and a trusted CA.
+# Set FPV_TEST_DATABASE_URL for a role that can create/drop the test databases.
+npm run test:postgres
+```
+
+A PostgreSQL revision conflict or uncertain write halts core mutations until reconciliation and a controlled restart; no automatic retries or fallback writes. A hard game-server restart records unfinished team races as interrupted, not resumed or awarded, when their journal survives.
