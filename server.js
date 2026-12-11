@@ -7,6 +7,7 @@ const season84=require('./season84');
 const relayIntegrity91=require('./relay-integrity91');
 const relayIntegrity92=require('./relay-integrity92');
 const root=__dirname,port=Number(process.env.PORT||8080),rooms=new Map();
+const corePersistence=require('./core-persistence99').createCorePersistence(root);
 // Serve only explicitly routed files. Missing assets must never crash the process.
 function serveLocalFile(res, filename, contentType) {
  const file=path.join(root,filename);
@@ -30,7 +31,7 @@ function serveLocalFile(res, filename, contentType) {
 const boardFile=path.join(root,'leaderboards.json');
 const profileFile=path.join(root,'pilot_profiles.json');
 const combatFile=path.join(root,'combat_stats.json');let combatStats={};try{combatStats=JSON.parse(fs.readFileSync(combatFile,'utf8'))}catch{}
-function saveCombat(){const tmp=combatFile+'.tmp';fs.writeFileSync(tmp,JSON.stringify(combatStats));fs.renameSync(tmp,combatFile)}
+function saveCombat(){return corePersistence.save('combat_stats.json',combatStats)}
 const MATCH_MS=5*60*1000, SCORE_LIMIT=15;
 function spawn(team){return {x:team==='blue'?55:-55,y:7,z:0}}
 function matchState(r){return {type:'matchState',premium:!!r.premium,mode:r.mode,remaining:Math.max(0,Math.ceil((r.endsAt-Date.now())/1000)),ended:r.ended,winner:r.winner,teamScores:r.teamScores,scoreLimit:SCORE_LIMIT}}
@@ -39,10 +40,10 @@ function checkMatch(r){if(r.mode==='race'||r.ended)return;if(r.teamScores.red>=S
 setInterval(()=>{for(const r of rooms.values()){checkMatch(r);if(r.mode!=='race')broadcast(r,matchState(r))}},1000).unref();
 // Premium access is revalidated while players remain in the room; ownership changes revoke access.
 setInterval(async()=>{for(const r of rooms.values()){if(!r.premium)continue;for(const p of [...r.pilots.values()]){if(p.premiumRechecking)continue;p.premiumRechecking=true;try{const session=sessionByToken(p.premiumSessionToken);if(!session||session.account!==p.premiumAccount||(await lookupEligible(session.account,p.premiumAsset)).eligible!==true)throw Error('Premium NFT entitlement expired or revoked');p.premiumChecked=Date.now()}catch{send(p.ws,{type:'error',message:'Premium entitlement could not be verified; removed from premium arena'});leave(p)}finally{p.premiumRechecking=false}}}},60000).unref();let profiles={};try{profiles=JSON.parse(fs.readFileSync(profileFile,'utf8'))}catch{}
-function saveProfiles(){const tmp=profileFile+'.tmp';fs.writeFileSync(tmp,JSON.stringify(profiles));fs.renameSync(tmp,profileFile)}
+function saveProfiles(){return corePersistence.save('pilot_profiles.json',profiles)}
 function guestToken(){return crypto.randomBytes(32).toString('hex')}
 let boards={};try{boards=JSON.parse(fs.readFileSync(boardFile,'utf8'))}catch{}
-function persist(){const tmp=boardFile+'.tmp';fs.writeFileSync(tmp,JSON.stringify(boards));fs.renameSync(tmp,boardFile)}
+function persist(){return corePersistence.save('leaderboards.json',boards)}
 function cleanCourse(c){return String(c||'').slice(0,80).replace(/[^a-zA-Z0-9:_-]/g,'')}
 function boardFor(c){return (boards[c]||[]).slice(0,15)}
 // WAX Cloud Wallet legacy proof authentication: backend verifies the signed nonce
@@ -780,7 +781,7 @@ if(pathname==='/season.html'&&req.method==='GET'){return serveLocalFile(res,'sea
 if(pathname==='/waxjs.js'&&req.method==='GET')return serveLocalFile(res,'waxjs.js','application/javascript; charset=utf-8');
 if(pathname==='/api/guest-profile' && req.method==='POST'){
  res.setHeader('content-type','application/json');res.setHeader('cache-control','no-store');
- const token=guestToken(),id=crypto.randomUUID();profiles[id]={tokenHash:crypto.createHash('sha256').update(token).digest('hex'),created:Date.now(),name:'Pilot'};saveProfiles();res.end(JSON.stringify({id,token,kind:'guest',walletVerified:false}));return;
+ const token=guestToken(),id=crypto.randomUUID();profiles[id]={tokenHash:crypto.createHash('sha256').update(token).digest('hex'),created:Date.now(),name:'Pilot'};try{await saveProfiles()}catch(e){delete profiles[id];console.error('Profile persistence failed',e.message);res.statusCode=503;res.end(JSON.stringify({error:'Profile storage unavailable'}));return;}res.end(JSON.stringify({id,token,kind:'guest',walletVerified:false}));return;
 }
 if(pathname==='/api/verify-asset'){
  res.setHeader('content-type','application/json; charset=utf-8');res.setHeader('cache-control','no-store');
@@ -980,9 +981,9 @@ if(m.type==='combatFire'&&r.mode!=='race'&&!r.ended){if(r.premium&&(!sessionByTo
   if(forward>0&&forward<nearest&&side<3.5&&Math.abs(dy)<3.5){nearest=forward;victim=other}
  }
  if(victim){victim.hp=Math.max(0,victim.hp-25);send(victim.ws,{type:'combatHit',hp:victim.hp,attacker:p.name});if(victim.hp===0){p.kills++;victim.deaths++;if(r.mode==='tdm')r.teamScores[p.team]++;if(r.flag?.carrier===victim.id){r.flag={carrier:null,at:'base'};broadcast(r,{type:'flagEvent',message:'Flag returned to base'})}victim.hp=100;victim.spawnShield=now+3000;victim.position=null;send(victim.ws,{type:'combatRespawn',hp:100,spawn:spawn(victim.team)});
- const key=p.profileId||'guest:'+p.id;combatStats[key]??={kills:0,deaths:0,wins:0};combatStats[key].kills++;if(victim.profileId){combatStats[victim.profileId]??={kills:0,deaths:0,wins:0};combatStats[victim.profileId].deaths++}try{saveCombat()}catch(e){console.error('Combat stats persistence failed',e.message)}broadcast(r,{type:'combatKill',attacker:p.name,victim:victim.name});}combatBoard(r);checkMatch(r)}return;
+ const key=p.profileId||'guest:'+p.id;combatStats[key]??={kills:0,deaths:0,wins:0};combatStats[key].kills++;if(victim.profileId){combatStats[victim.profileId]??={kills:0,deaths:0,wins:0};combatStats[victim.profileId].deaths++}try{await saveCombat()}catch(e){console.error('Combat stats persistence failed',e.message)}broadcast(r,{type:'combatKill',attacker:p.name,victim:victim.name});}combatBoard(r);checkMatch(r)}return;
 }
 if(m.type==='start'){p.raceStarted=Date.now();return}
-if(m.type==='finish'){if(typeof m.time!=='number'||!Number.isFinite(m.time)||m.time<1||m.time>3600)return;const course=cleanCourse(m.course);if(course!==r.course)return;const now=Date.now();if(!p.raceStarted||now-p.raceStarted<1000||now-p.raceStarted<m.time*850||now-p.lastFinish<1500)return send(ws,{type:'error',message:'Race submission rejected: server timing check failed'});p.lastFinish=now;p.raceStarted=0;const row={name:p.name,time:Math.round(m.time*100)/100,course,date:Date.now(),verified:false,guestAuthenticated:!!p.profileId};boards[course]=[...boardFor(course),row].sort((a,b)=>a.time-b.time).slice(0,15);try{persist()}catch(e){console.error('Leaderboard persistence failed',e.message)}leaders(r)}
+if(m.type==='finish'){if(typeof m.time!=='number'||!Number.isFinite(m.time)||m.time<1||m.time>3600)return;const course=cleanCourse(m.course);if(course!==r.course)return;const now=Date.now();if(!p.raceStarted||now-p.raceStarted<1000||now-p.raceStarted<m.time*850||now-p.lastFinish<1500)return send(ws,{type:'error',message:'Race submission rejected: server timing check failed'});p.lastFinish=now;p.raceStarted=0;const row={name:p.name,time:Math.round(m.time*100)/100,course,date:Date.now(),verified:false,guestAuthenticated:!!p.profileId};boards[course]=[...boardFor(course),row].sort((a,b)=>a.time-b.time).slice(0,15);try{await persist()}catch(e){console.error('Leaderboard persistence failed',e.message)}leaders(r)}
 });ws.on('close',()=>{team72Drop(p);rankedDrop(p);leave(p)});ws.on('error',()=>{team72Drop(p);rankedDrop(p);leave(p)})});
 server.listen(port,()=>console.log(`WAX FPV Arena: http://localhost:${port}`));
