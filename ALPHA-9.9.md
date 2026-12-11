@@ -1,0 +1,3 @@
+# Alpha 9.9 infrastructure prototype
+
+No runtime integration yet. storage99.js provides allowlisted local JSON storage and offline export/restore. Export only from a quiescent or consistent copied filesystem; live writes can produce inconsistent cross-file snapshots. Keep each server export separate and private; snapshots contain potentially sensitive player records and tokens. Never commit snapshots. Restore only into a new directory, inspect conflicts manually, and retain originals. PostgreSQL adapter, transaction semantics, live data recovery and regression testing remain pending. Do not deploy or change main. All three live services reported commit c81ec07752c3ed13ff4a58c5ec3183a0d4968290. Disk attachment and live file contents unverified. No provider provisioned.
