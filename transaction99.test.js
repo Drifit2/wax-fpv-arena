@@ -1,0 +1,3 @@
+const {test}=require('node:test'),assert=require('node:assert/strict');
+const {PgStorage}=require('./storage99-pg');
+test('lost commit response is ambiguous and discards connection',async()=>{const calls=[];let discarded;const s=new PgStorage({connect:async()=>({release:v=>discarded=v,query:async q=>{calls.push(q);if(q==='COMMIT')throw Error('lost response');return {rowCount:1,rows:[{revision:'1'}]};}})});await assert.rejects(s.writeBatch([{name:'leaderboards.json',bytes:Buffer.from('{}'),expected:0}]),{code:'FPV_COMMIT_UNKNOWN'});assert.equal(discarded,true);assert.equal(calls.includes('ROLLBACK'),false);});
